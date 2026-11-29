@@ -965,7 +965,11 @@ DCOMPOSE
 reload_nginx() {
   local nginx_running
   nginx_running=$(docker ps -q -f name=mostech-nginx-proxy)
-  [ -n "$nginx_running" ] && docker exec mostech-nginx-proxy nginx -s reload 2>/dev/null
+  if [ -n "$nginx_running" ]; then
+    if ! docker exec mostech-nginx-proxy nginx -s reload 2>/dev/null; then
+      warn "Nginx reload gagal. Cek config dengan: docker exec mostech-nginx-proxy nginx -t"
+    fi
+  fi
 }
 
 generate_nginx_conf() {
@@ -1108,10 +1112,12 @@ regenerate_all_nginx_confs() {
       local panel_ports pp po
       if panel_ports=$(get_panel_ports "$name"); then
         read -r pp po <<< "$panel_ports"
-        generate_panel_nginx_conf "$name" "$pp" "$po" && ok "$name (panel)"
+        write_panel_nginx_conf "$name" "$pp" "$po" && ok "$name (panel)"
       fi
     fi
   done
+  generate_panel_remote_nginx_conf
+  reload_nginx
 }
 
 # ╔══════════════════════════════════════╗
@@ -1440,30 +1446,25 @@ volumes:
 EOF
 }
 
-generate_panel_nginx_conf() {
+write_panel_nginx_conf() {
   local name="$1" port_panel="$2" port_portal="$3"
   load_config
   [ -z "$BASE_DOMAIN" ] && return 0
 
   # "<name>.panel.conf": dots are not allowed in instance names, so this
   # can never collide with another instance's "<name>.conf".
+  # Only exact panel-<name> and portal-<name> server_names live here;
+  # wildcard Remote ONU routing (*.BASE_DOMAIN -> <SN>-<instance>) is handled
+  # centrally by 00-panel.remote.conf via Nginx `map` so wildcard server_name
+  # never overrides regex rules across multiple instances.
   local conf="$NGINX_CONF_DIR/${name}.panel.conf"
   : > "$conf"
-
-  # Route <SerialNumber>-<instance>.<BASE_DOMAIN> to this instance's panel so
-  # every instance supports Remote Device Web simultaneously under one wildcard cert.
-  local escaped_domain="${BASE_DOMAIN//./\\.}"
-  local panel_server_names="panel-${name}.${BASE_DOMAIN} ~^[^.]+-${name}\\.${escaped_domain}\$"
-  if ! grep -ql "\*\.${BASE_DOMAIN}" "$NGINX_CONF_DIR"/*.panel.conf 2>/dev/null; then
-    panel_server_names="${panel_server_names} *.${BASE_DOMAIN}"
-  fi
 
   local pair sub port sname
   for pair in "panel-${name}:${port_panel}" "portal-${name}:${port_portal}"; do
     sub="${pair%:*}"
     port="${pair##*:}"
     sname="${sub}.${BASE_DOMAIN}"
-    [ "$sub" == "panel-${name}" ] && sname="$panel_server_names"
     if [ "$SSL_ENABLED" == "true" ]; then
       cat >> "$conf" <<EOF
 server {
@@ -1483,9 +1484,12 @@ server {
         proxy_http_version 1.1;
         proxy_read_timeout 120s;
         proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Proto \$panel_forwarded_proto;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$panel_connection_upgrade;
     }
 }
 EOF
@@ -1499,24 +1503,209 @@ server {
         proxy_http_version 1.1;
         proxy_read_timeout 120s;
         proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Proto \$panel_forwarded_proto;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$panel_connection_upgrade;
     }
 }
 EOF
     fi
   done
-  reload_nginx
   log_action "NGINX" "Panel proxy config for '$name' created"
+}
+
+generate_panel_remote_nginx_conf() {
+  local exclude_name="${1:-}"
+  local router_conf="$NGINX_CONF_DIR/00-panel.remote.conf"
+  load_config
+
+  if [ -z "$BASE_DOMAIN" ]; then
+    rm -f "$router_conf"
+    return 0
+  fi
+
+  shopt -s nullglob
+  local DIRS=("$INSTANCES_DIR"/*/)
+  shopt -u nullglob
+
+  local entries=()
+  local dir inst panel_ports pp po
+  for dir in "${DIRS[@]}"; do
+    inst=$(basename "$dir")
+    [ -n "$exclude_name" ] && [ "$inst" == "$exclude_name" ] && continue
+    if panel_ports=$(get_panel_ports "$inst"); then
+      read -r pp po <<< "$panel_ports"
+      entries+=("${#inst} ${inst} ${pp}")
+
+      # Auto-migrate legacy per-instance *.panel.conf that still contains a
+      # wildcard (*.BASE_DOMAIN) or regex server_name so it cannot shadow
+      # 00-panel.remote.conf.
+      local inst_conf="$NGINX_CONF_DIR/${inst}.panel.conf"
+      if [ -f "$inst_conf" ] && grep -qE "(\*\.${BASE_DOMAIN//./\\.}|~\^)" "$inst_conf" 2>/dev/null; then
+        write_panel_nginx_conf "$inst" "$pp" "$po"
+      fi
+    fi
+  done
+
+  if [ ${#entries[@]} -eq 0 ]; then
+    rm -f "$router_conf"
+    return 0
+  fi
+
+  # Sort longest instance name first so suffix '-my-inst' matches before '-inst'
+  local sorted_entries
+  sorted_entries=$(printf '%s\n' "${entries[@]}" | sort -rn -k1,1)
+
+  local domain_lower="${BASE_DOMAIN,,}"
+  local escaped_domain="${domain_lower//./\\.}"
+
+  local upstreams_block=""
+  local map_entries=""
+  local idx=0
+  local _len inst_name inst_port inst_lower upstream_name
+  while read -r _len inst_name inst_port; do
+    [ -z "$inst_name" ] && continue
+    ((++idx))
+    inst_lower="${inst_name,,}"
+    upstream_name="gacs_panel_${idx}"
+    upstreams_block+="upstream ${upstream_name} {
+    # instance: ${inst_name}
+    server host.docker.internal:${inst_port};
+}
+"
+    map_entries+="    \"~*^[^.]+-${inst_lower}\\.${escaped_domain}\$\" ${upstream_name};
+"
+  done <<< "$sorted_entries"
+
+  cat > "$router_conf" <<EOF
+# Auto-generated by GACS-Farm - SkyGenPanel Multi-Instance Wildcard Remote ONU Router.
+# Routes <SerialNumber>-<instance>.${BASE_DOMAIN} to the matching instance's SkyGenPanel.
+
+map \$http_x_forwarded_proto \$panel_forwarded_proto {
+    default \$http_x_forwarded_proto;
+    ""      \$scheme;
+}
+
+map \$http_upgrade \$panel_connection_upgrade {
+    default upgrade;
+    ""      "";
+}
+
+${upstreams_block}
+map \$host \$panel_remote_upstream {
+    default "";
+${map_entries}}
+EOF
+
+  if [ "$SSL_ENABLED" == "true" ]; then
+    cat >> "$router_conf" <<EOF
+server {
+    listen 80;
+    server_name *.${BASE_DOMAIN};
+    return 301 https://\$host\$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name *.${BASE_DOMAIN};
+    ssl_certificate /etc/letsencrypt/live/${BASE_DOMAIN}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${BASE_DOMAIN}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+    location / {
+        if (\$panel_remote_upstream = "") {
+            return 444;
+        }
+        proxy_pass http://\$panel_remote_upstream;
+        proxy_http_version 1.1;
+        proxy_read_timeout 120s;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$panel_forwarded_proto;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$panel_connection_upgrade;
+    }
+}
+EOF
+  else
+    cat >> "$router_conf" <<EOF
+server {
+    listen 80;
+    server_name *.${BASE_DOMAIN};
+    location / {
+        if (\$panel_remote_upstream = "") {
+            return 444;
+        }
+        proxy_pass http://\$panel_remote_upstream;
+        proxy_http_version 1.1;
+        proxy_read_timeout 120s;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$panel_forwarded_proto;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$panel_connection_upgrade;
+    }
+}
+EOF
+  fi
+
+  log_action "NGINX" "Panel wildcard remote router updated (${idx} instance(s))"
+}
+
+generate_panel_nginx_conf() {
+  local name="$1" port_panel="$2" port_portal="$3"
+  write_panel_nginx_conf "$name" "$port_panel" "$port_portal"
+  generate_panel_remote_nginx_conf
+  reload_nginx
 }
 
 remove_panel_nginx_conf() {
   local name="$1"
   if [ -f "$NGINX_CONF_DIR/${name}.panel.conf" ]; then
     rm -f "$NGINX_CONF_DIR/${name}.panel.conf"
-    reload_nginx
     log_action "NGINX" "Panel proxy config for '$name' removed"
+  fi
+  generate_panel_remote_nginx_conf "$name"
+  reload_nginx
+}
+
+regenerate_panel_nginx_confs() {
+  header "SYNC NGINX PANEL PROXY"
+  load_config
+  if [ -z "$BASE_DOMAIN" ]; then
+    err "BASE_DOMAIN belum dikonfigurasi."
+    return 1
+  fi
+
+  shopt -s nullglob
+  local DIRS=("$INSTANCES_DIR"/*/)
+  shopt -u nullglob
+
+  local count=0
+  local dir inst panel_ports pp po
+  for dir in "${DIRS[@]}"; do
+    inst=$(basename "$dir")
+    if panel_ports=$(get_panel_ports "$inst"); then
+      read -r pp po <<< "$panel_ports"
+      write_panel_nginx_conf "$inst" "$pp" "$po"
+      ok "$inst (panel=:$pp, portal=:$po)"
+      ((++count))
+    fi
+  done
+
+  generate_panel_remote_nginx_conf
+  reload_nginx
+
+  if [ "$count" -gt 0 ]; then
+    ok "Nginx panel & wildcard remote ONU router disinkronkan untuk ${W}${count}${N} instance."
+  else
+    info "Tidak ada instance dengan SkyGenPanel. Router wildcard dibersihkan."
   fi
 }
 
@@ -1638,6 +1827,7 @@ manage_panel_menu() {
     echo -e "  ${C}▸${N} ${W}2${N}  🔄  Update panel (pull source + rebuild + recreate semua)"
     echo -e "  ${C}▸${N} ${W}3${N}  ℹ️   Show panel info"
     echo -e "  ${C}▸${N} ${W}4${N}  🗑️   Remove panel dari instance"
+    echo -e "  ${C}▸${N} ${W}5${N}  🌐  Sync Nginx Proxy & Wildcard Remote ONU"
     echo -e "  ${C}▸${N} ${W}0${N}  ↩️   Back"
     divider
     local choice
@@ -1675,6 +1865,7 @@ manage_panel_menu() {
           fi
         fi
         ;;
+      5) regenerate_panel_nginx_confs ;;
       0) return ;;
       *) err "Invalid option." ;;
     esac
