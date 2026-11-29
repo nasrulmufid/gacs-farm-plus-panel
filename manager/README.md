@@ -24,6 +24,7 @@ Submenu untuk mengelola semua instance GenieACS:
 - **Pause / Unpause** — Freeze atau unfreeze instance tanpa menghentikan container.
 - **Uninstall Instance** — Hapus total container, image, volume, konfigurasi Nginx, L2TP user, dan route.
 - **SkyGenPanel (Add / Update / Remove)** — Tambah panel operator & portal pelanggan ke instance yang sudah ada, update image panel untuk semua instance, lihat info akses panel, atau hapus panel dari instance tertentu.
+- **Restart Instance** — Restart satu atau semua instance (semua service, GenieACS saja, SkyGenPanel saja, atau recreate container tanpa menghapus data).
 
 ### [2] View Activity Log
 Baca riwayat semua aksi dari `log.txt`. Mendukung filter dan pencarian kata kunci.

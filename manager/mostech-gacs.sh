@@ -2008,6 +2008,178 @@ pause_instance() {
   fi
 }
 
+restart_instance_services() {
+  local instance_name="$1"
+  local mode="${2:-all}"
+  local target_dir="$INSTANCES_DIR/$instance_name"
+
+  if [ ! -f "$target_dir/docker-compose.yml" ]; then
+    err "File docker-compose.yml untuk instance '$instance_name' tidak ditemukan."
+    return 1
+  fi
+
+  local label=""
+  local services=()
+  case "$mode" in
+    all)
+      label="all services"
+      ;;
+    genieacs)
+      label="genieacs services"
+      services=(genieacs-cwmp genieacs-nbi genieacs-fs genieacs-ui)
+      ;;
+    panel)
+      if ! instance_has_panel "$instance_name"; then
+        warn "Instance '$instance_name' belum punya SkyGenPanel."
+        return 1
+      fi
+      label="panel"
+      services=(panel)
+      ;;
+    recreate)
+      label="recreate"
+      ;;
+    *)
+      err "Mode restart tidak valid: $mode"
+      return 1
+      ;;
+  esac
+
+  if [ "$mode" == "recreate" ]; then
+    step "Recreating containers for '${W}$instance_name${N}' (data tetap aman)..."
+    if (cd "$target_dir" && $DOCKER_COMPOSE down && $DOCKER_COMPOSE up -d); then
+      local running
+      running=$(cd "$target_dir" 2>/dev/null && $DOCKER_COMPOSE ps --status running -q 2>/dev/null | wc -l | tr -d ' ')
+      log_action "RESTART" "'$instance_name' recreated (down & up)"
+      ok "Instance '${W}$instance_name${N}' berhasil di-recreate (${running} containers running)."
+      return 0
+    else
+      log_action "RESTART" "FAILED - '$instance_name' (recreate)"
+      err "Gagal recreate instance '${W}$instance_name${N}'."
+      return 1
+    fi
+  fi
+
+  # Unpause first if any target containers are currently paused
+  local paused
+  paused=$(cd "$target_dir" 2>/dev/null && $DOCKER_COMPOSE ps --status paused -q "${services[@]}" 2>/dev/null)
+  if [ -n "$paused" ]; then
+    step "Unpausing containers for '${W}$instance_name${N}'..."
+    (cd "$target_dir" && $DOCKER_COMPOSE unpause "${services[@]}" >/dev/null 2>&1)
+  fi
+
+  step "Restarting '${W}$instance_name${N}' (${label})..."
+  local existing
+  existing=$(cd "$target_dir" 2>/dev/null && $DOCKER_COMPOSE ps -a -q "${services[@]}" 2>/dev/null)
+  local cmd_ok=0
+  if [ -z "$existing" ]; then
+    info "Container belum berjalan/dibuat, menjalankan service..."
+    (cd "$target_dir" && $DOCKER_COMPOSE up -d "${services[@]}") && cmd_ok=1
+  else
+    (cd "$target_dir" && $DOCKER_COMPOSE restart "${services[@]}") && cmd_ok=1
+  fi
+
+  if [ "$cmd_ok" -eq 1 ]; then
+    local running
+    running=$(cd "$target_dir" 2>/dev/null && $DOCKER_COMPOSE ps --status running -q 2>/dev/null | wc -l | tr -d ' ')
+    log_action "RESTART" "'$instance_name' restarted ($label)"
+    ok "Instance '${W}$instance_name${N}' berhasil di-restart (${label}, ${running} containers running)."
+    return 0
+  else
+    log_action "RESTART" "FAILED - '$instance_name' ($label)"
+    err "Gagal restart instance '${W}$instance_name${N}' (${label})."
+    return 1
+  fi
+}
+
+restart_instance() {
+  header "RESTART INSTANCE"
+  if ! list_instances; then return; fi
+
+  echo ""
+  local SELECTION
+  read -p "$(echo -e "${B}►${N} Pilih nomor instance (atau '${W}all${N}' untuk semua, '${W}0${N}' untuk batal): ")" SELECTION
+
+  if [[ -z "$SELECTION" || "$SELECTION" == "0" ]]; then
+    warn "Cancelled."
+    return
+  fi
+
+  if [[ "$SELECTION" =~ ^[aA][lL][lL]$ ]]; then
+    local total=${#INSTANCE_LIST[@]}
+    local CONFIRM
+    read -p "$(echo -e "${Y}?${N} Restart semua (${W}${total}${N}) instance? (y/n): ")" CONFIRM
+    if [[ ! "$CONFIRM" =~ ^[yY]$ ]]; then
+      warn "Cancelled."
+      return
+    fi
+
+    local ok_count=0 fail_count=0 inst
+    for inst in "${INSTANCE_LIST[@]}"; do
+      if restart_instance_services "$inst" "all"; then
+        ((++ok_count))
+      else
+        ((++fail_count))
+      fi
+    done
+
+    divider
+    if [ "$fail_count" -eq 0 ]; then
+      ok "Semua instance berhasil di-restart (${W}${ok_count}/${total}${N})."
+    else
+      warn "Selesai: ${W}${ok_count}/${total}${N} berhasil, ${R}${fail_count}${N} gagal."
+    fi
+    return
+  fi
+
+  if [[ ! "$SELECTION" =~ ^[0-9]+$ ]] || [ "$SELECTION" -lt 1 ] || [ "$SELECTION" -gt ${#INSTANCE_LIST[@]} ]; then
+    err "Nomor tidak valid."
+    return
+  fi
+
+  local INSTANCE_NAME="${INSTANCE_LIST[$((SELECTION-1))]}"
+  local has_panel=0
+  instance_has_panel "$INSTANCE_NAME" && has_panel=1
+
+  echo ""
+  echo -e "${W}Mode restart untuk '${C}${INSTANCE_NAME}${W}':${N}"
+  if [ "$has_panel" -eq 1 ]; then
+    echo -e "  ${W}1.${N} Restart semua service (GenieACS + MongoDB + SkyGenPanel) ${D}[default]${N}"
+    echo -e "  ${W}2.${N} Restart GenieACS saja (cwmp, nbi, fs, ui)"
+    echo -e "  ${W}3.${N} Restart SkyGenPanel saja (panel)"
+    echo -e "  ${W}4.${N} Recreate container (down & up -d, data tetap aman)"
+    echo -e "  ${W}0.${N} Batal"
+  else
+    echo -e "  ${W}1.${N} Restart semua service (GenieACS + MongoDB) ${D}[default]${N}"
+    echo -e "  ${W}2.${N} Restart GenieACS saja (cwmp, nbi, fs, ui)"
+    echo -e "  ${W}3.${N} Recreate container (down & up -d, data tetap aman)"
+    echo -e "  ${W}0.${N} Batal"
+  fi
+
+  local MODE_CHOICE
+  read -p "$(echo -e "${B}►${N} Pilihan [1]: ")" MODE_CHOICE
+  MODE_CHOICE="${MODE_CHOICE:-1}"
+
+  if [ "$has_panel" -eq 1 ]; then
+    case "$MODE_CHOICE" in
+      1) restart_instance_services "$INSTANCE_NAME" "all" ;;
+      2) restart_instance_services "$INSTANCE_NAME" "genieacs" ;;
+      3) restart_instance_services "$INSTANCE_NAME" "panel" ;;
+      4) restart_instance_services "$INSTANCE_NAME" "recreate" ;;
+      0) warn "Cancelled." ;;
+      *) err "Pilihan tidak valid." ;;
+    esac
+  else
+    case "$MODE_CHOICE" in
+      1) restart_instance_services "$INSTANCE_NAME" "all" ;;
+      2) restart_instance_services "$INSTANCE_NAME" "genieacs" ;;
+      3) restart_instance_services "$INSTANCE_NAME" "recreate" ;;
+      0) warn "Cancelled." ;;
+      *) err "Pilihan tidak valid." ;;
+    esac
+  fi
+}
+
 # ╔══════════════════════════════════════╗
 # ║            UNINSTALL                 ║
 # ╚══════════════════════════════════════╝
@@ -2106,6 +2278,7 @@ manage_instance_menu() {
     echo -e "  ${C}▸${N} ${W}3${N}  ⏸️   Pause / Unpause"
     echo -e "  ${C}▸${N} ${W}4${N}  🗑️   Uninstall Instance"
     echo -e "  ${C}▸${N} ${W}5${N}  🖥️   SkyGenPanel (Add / Update / Remove)"
+    echo -e "  ${C}▸${N} ${W}6${N}  🔄  Restart Instance"
     echo -e "  ${C}▸${N} ${W}0${N}  ↩️   Back"
     divider
     read -p "$(echo -e "${B}►${N} Pilihan: ")" INST_MENU
@@ -2116,6 +2289,7 @@ manage_instance_menu() {
       3) pause_instance ;;
       4) uninstall_instance ;;
       5) manage_panel_menu; continue ;;
+      6) restart_instance ;;
       0) return ;;
       *) err "Invalid option." ;;
     esac

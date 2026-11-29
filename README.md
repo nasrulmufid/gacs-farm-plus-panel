@@ -22,6 +22,7 @@ CLI manager untuk deploy, monitor, dan manage **multi-instance GenieACS (TR-069 
 | **SkyGenPanel Integration** | Auto-deploy panel operator & portal pelanggan per instance (`panel-<nama>` & `portal-<nama>`) |
 | **Version Support** | GenieACS Stable (v1.2) dan Latest (v1.3-dev) |
 | **Pause/Unpause** | Freeze instance tanpa menghentikan container |
+| **Restart Instance** | Restart semua service, GenieACS saja, SkyGenPanel saja, recreate container, atau restart semua instance |
 | **Activity Log** | Riwayat semua aksi dengan filter dan search |
 
 ---
@@ -143,6 +144,7 @@ sudo ./mostech-gacs.sh
   3. Pause / Unpause
   4. Uninstall Instance
   5. SkyGenPanel (Add / Update / Remove)
+  6. Restart Instance
   0. Back
 ```
 
